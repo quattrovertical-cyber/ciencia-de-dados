@@ -1,0 +1,193 @@
+-- %%
+--------------------------------------------------------------------------------------
+-- Aula 32: Otimização Física — PARTITION BY e CLUSTER BY
+--------------------------------------------------------------------------------------
+-- Objetivo: aprender a organizar fisicamente uma tabela no BigQuery para que as
+-- consultas leiam menos dados e rodem mais rápido — usando particionamento (dividir a
+-- tabela em "gavetas" por data) e clustering (ordenar cada gaveta pelas colunas mais
+-- consultadas). São recursos de modelagem física: não mudam o resultado da query —
+-- mudam quanto ele custa e quanto ele demora.
+--
+-- Pré-requisito: você já viu CREATE TABLE AS SELECT e sabe filtrar por data com WHERE
+-- data_hora_pedido BETWEEN .... Aqui vamos usar essa mesma sintaxe, anotando como o
+-- BigQuery deve guardar os dados por baixo dos panos.
+
+--------------------------------------------------------------------------------------
+-- Modelo mental
+--------------------------------------------------------------------------------------
+-- Uma tabela sem particionamento é como um arquivo único gigante: para achar os pedidos
+-- de ontem, o BigQuery precisa ler tudo e descartar o que não interessa.
+--
+-- Particionar é como abrir um armário com uma gaveta por dia: quando você filtra por
+-- data_hora_pedido = '2025-06-14', o BigQuery abre só aquela gaveta e ignora o resto do
+-- histórico. Você paga por muito menos bytes lidos.
+--
+-- Clusterizar é como ordenar os papéis dentro de cada gaveta: mesmo depois de abrir a
+-- gaveta do dia, se você buscar por um restaurante_id específico, o BigQuery pula direto
+-- para o bloco daquele restaurante em vez de ler a gaveta inteira.
+--
+-- Recurso          | O que faz                                             | Ganho principal
+-- -----------------|-------------------------------------------------------|------------------------------------------------------
+-- PARTITION BY     | Divide a tabela em blocos por coluna (data, inteiro)  | Reduz bytes lidos ao filtrar a coluna de partição
+-- CLUSTER BY       | Ordena linhas de cada partição por até 4 colunas      | Reduz bytes em filtros e GROUP BY nas colunas cluster
+--
+-- Regra de bolso: particione pela coluna que aparece no WHERE de quase toda query
+-- (geralmente data). Clusterize pelas colunas usadas em filtros ou GROUP BY frequentes
+-- (IDs de entidades: restaurante, cliente, produto).
+
+-- %%
+--------------------------------------------------------------------------------------
+-- Exemplo — tabela pedidos particionada por data e clusterizada por restaurante + cliente
+--------------------------------------------------------------------------------------
+-- Cenário: a tabela pedidos da EntregaJá é a mais consultada da base analítica.
+-- Praticamente todo relatório filtra por período (vendas do dia, semana, mês) e agrupa
+-- por restaurante ou cliente. Vamos criar uma versão otimizada dela.
+--
+-- Decisões de modelagem:
+-- Particionar por data_hora_pedido: quase toda consulta filtra por período. O BigQuery
+-- cria uma "gaveta" diária; ao filtrar por um dia, lê apenas seus dados.
+-- Clusterizar por restaurante_id e cliente_id: são as colunas mais usadas em GROUP BY e
+-- filtros. Dentro de cada partição diária, os dados ficam ordenados por restaurante e,
+-- dentro dele, por cliente.
+
+CREATE OR REPLACE TABLE `unipdsaula-513520.entregaJa.pedidos_otimizados`
+PARTITION BY DATE(data_hora_pedido)                 -- particionar por data (ver nota sobre sandbox abaixo)
+CLUSTER BY restaurante_id, cliente_id               -- clusterizar por restaurante_id e cliente_id
+AS
+SELECT * FROM `unipdsaula-513520.entregaJa.pedidos` -- popular a tabela com os dados dos pedidos
+;
+
+-- Como ler, peça por peça:
+-- 1. CREATE OR REPLACE TABLE cria a tabela do zero (ou substitui, se já existir). Ao
+--    contrário de CREATE TABLE IF NOT EXISTS, ela é sempre recriada, útil para iterar.
+-- 2. PARTITION BY DATE(data_hora_pedido) instrui o BigQuery a guardar os dados em
+--    partições diárias pela data extraída de data_hora_pedido. Como a coluna é TIMESTAMP,
+--    usamos DATE(...) para "arredondar para o dia".
+-- 3. CLUSTER BY restaurante_id, cliente_id ordena os blocos primeiro por restaurante e,
+--    dentro dele, por cliente. A ordem importa: filtros por restaurante_id são otimizados
+--    sozinhos; filtros somente por cliente_id não ganham tanto, pois o cluster é
+--    hierárquico.
+-- 4. AS SELECT * FROM ... popula a nova tabela com a tabela original.
+
+
+
+------------------------
+-- parei aqui |
+--            V
+------------------------
+
+
+
+-- %%
+--------------------------------------------------------------------------------------
+-- Como validar o ganho
+--------------------------------------------------------------------------------------
+-- Execute a mesma query na tabela original e na otimizada e compare "bytes processed"
+-- na aba de detalhes do BigQuery.
+-- Na tabela original: lê a tabela inteira
+SELECT COUNT(*)
+FROM `unipds-503513.entregaja.pedidos`
+WHERE DATE(data_hora_pedido) = '2025-06-14'
+;
+
+-- %%
+-- Na tabela otimizada: lê só a partição do dia
+SELECT COUNT(*)
+FROM `unipds-503513.entregaja.pedidos_otimizados2`
+WHERE DATE(data_hora_pedido) = '2025-06-14'
+;
+-- Se o particionamento funcionou, a segunda query mostra uma fração dos bytes processados
+-- da primeira.
+
+-- %%
+--------------------------------------------------------------------------------------
+-- Limitações no BigQuery Sandbox (e por que a linha PARTITION BY está comentada)
+--------------------------------------------------------------------------------------
+-- O BigQuery Sandbox é o modo gratuito, sem cartão de crédito, usado nas aulas. Ele tem
+-- restrições que não existem no BigQuery pago, e algumas afetam diretamente o exemplo.
+--
+-- 1. Expiração automática de 60 dias
+-- No sandbox, toda tabela e toda partição recebe um expiration_time padrão de 60 dias.
+-- Depois desse prazo, o BigQuery apaga a partição (ou a tabela inteira) automaticamente.
+--
+-- Na prática: se você particiona por data_hora_pedido e os dados são anteriores a 2024 —
+-- como na base entregaja, cuja carga histórica é anterior a 2026 — todas as partições
+-- nascem vencidas. A tabela é criada, mas as partições expiram na hora e não retornam
+-- dados em nenhuma consulta.
+--
+-- Sintoma típico:
+SELECT COUNT(*)
+FROM `unipds-503513.entregaja.pedidos_otimizados2`
+;
+-- Retorna 0, mesmo tendo populado a tabela com milhares de linhas.
+--
+-- Por isso PARTITION BY está comentado: sem ele, a tabela é criada sem particionamento,
+-- os dados históricos permanecem visíveis e CLUSTER BY continua funcionando normalmente.
+
+-- %%
+--------------------------------------------------------------------------------------
+-- Como testar particionamento no sandbox mesmo assim
+--------------------------------------------------------------------------------------
+-- Há três alternativas:
+-- 1. Usar dados sintéticos com data atual: gere uma tabela pequena com CURRENT_TIMESTAMP()
+--    ou datas dos últimos 30 dias, particione por ela e valide.
+-- 2. Particionar por uma coluna que não seja data histórica. Por exemplo:
+--    PARTITION BY RANGE_BUCKET(restaurante_id, GENERATE_ARRAY(0, 1000, 100)) cria
+--    partições por faixas de ID, sem envolver expiração temporal.
+-- 3. Desativar explicitamente a expiração (só funciona em conta paga):
+CREATE OR REPLACE TABLE `unipds-503513.entregaja.pedidos_otimizados2`
+PARTITION BY DATE(data_hora_pedido)
+OPTIONS (partition_expiration_days = NULL)   -- ignorado no sandbox
+AS
+SELECT * FROM `unipds-503513.entregaja.pedidos`
+;
+-- No sandbox, OPTIONS é ignorada e a expiração de 60 dias continua valendo.
+
+--------------------------------------------------------------------------------------
+-- Outras limitações do sandbox que valem lembrar
+--------------------------------------------------------------------------------------
+-- Limitação                         | Efeito no dia a dia
+-- ----------------------------------|----------------------------------------------------------
+-- Sem billing habilitado            | Sem streaming e DML em escala grande
+-- 1 TB processado por mês (grátis)  | Suficiente para aulas; monitore queries pesadas
+-- Máximo de 4.000 partições         | 10 anos de dados diários ≈ 3.650 partições, ainda cabe
+-- Sem CREATE PROCEDURE persistente  | Procedures rodam, mas expiram junto com a tabela
+
+-- %%
+--------------------------------------------------------------------------------------
+-- Resumo geral
+--------------------------------------------------------------------------------------
+-- Estrutura padrão para criar uma tabela otimizada:
+-- CREATE OR REPLACE TABLE `projeto.dataset.tabela_otimizada`
+-- PARTITION BY DATE(coluna_de_data)                   -- opcional; escolha a coluna mais filtrada
+-- CLUSTER BY coluna1_frequente, coluna2_frequente     -- opcional; até 4 colunas, ordem importa
+-- AS
+-- SELECT * FROM `projeto.dataset.tabela_original`;
+--
+-- Situação                                            | O que usar
+-- ----------------------------------------------------|--------------------------------------------------
+-- Query quase sempre filtra por período               | PARTITION BY DATE(coluna)
+-- Query quase sempre filtra por faixa de IDs          | PARTITION BY RANGE_BUCKET(...)
+-- Query filtra ou agrupa por IDs frequentes           | CLUSTER BY id_principal, id_secundario
+-- Tabela pequena (< 1 GB)                             | Nem particione nem clusterize — não compensa
+
+--------------------------------------------------------------------------------------
+-- Cuidados importantes
+--------------------------------------------------------------------------------------
+-- 1. Particionamento e clustering são de escrita, não de leitura. Você os define ao
+--    criar a tabela; não dá para adicionar particionamento a uma existente sem recriá-la
+--    (via CREATE OR REPLACE ou export/import).
+-- 2. A ordem do CLUSTER BY importa. CLUSTER BY restaurante_id, cliente_id otimiza filtros
+--    por restaurante_id e por restaurante_id + cliente_id. Filtros só por cliente_id não
+--    ganham tanto: a hierarquia é da esquerda para a direita, como índice composto.
+-- 3. Máximo de 4 colunas no CLUSTER BY. Mais que isso o BigQuery rejeita; escolha as que
+--    aparecem em mais queries.
+-- 4. Particionar por coluna de altíssima cardinalidade é ruim. Não particione por
+--    pedido_id: cria milhões de partições minúsculas e piora a performance. Use dimensões
+--    de granularidade razoável (dia, mês, faixa de ID).
+-- 5. No sandbox, cuidado com PARTITION BY DATE(...) em dados históricos. Partições com
+--    mais de 60 dias somem. Para exercitar a sintaxe, use datas recentes ou uma coluna
+--    não temporal.
+-- 6. Sempre valide o ganho olhando "bytes processed". É o único jeito de saber se a
+--    otimização está sendo usada. Se WHERE não bate com a coluna de partição (por exemplo,
+--    envolve EXTRACT ou cast), o BigQuery pode ignorá-la e ler a tabela inteira.
