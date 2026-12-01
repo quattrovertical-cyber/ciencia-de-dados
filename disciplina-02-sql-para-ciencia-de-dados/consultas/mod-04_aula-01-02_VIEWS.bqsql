@@ -237,13 +237,13 @@ SELECT
     ROUND(fr.faturamento_total, 2) AS faturamento_total,
     fr.qtd_pedidos,
     nr.nota_media
-FROM `unipds-503513.entregaja.vw_faturamento_por_restaurante` AS fr
-INNER JOIN `unipds-503513.entregaja.vw_nota_por_restaurante` AS nr
+FROM `unipdsaula-513520.entregaJa.vw_faturamento_por_restaurante` AS fr
+INNER JOIN `unipdsaula-513520.entregaJa.vw_nota_por_restaurante` AS nr
     ON fr.restaurante_id = nr.restaurante_id
-INNER JOIN `unipds-503513.entregaja.restaurantes` AS r
+INNER JOIN `unipdsaula-513520.entregaJa.restaurantes` AS r
     ON fr.restaurante_id = r.restaurante_id
 ORDER BY fr.faturamento_total DESC
-LIMIT 5
+--LIMIT 5
 ;
 -- O resultado é idêntico ao do Exemplo 1 — a única diferença é onde a lógica mora. Antes
 -- vivia dentro da query; agora vive no dataset, e a query final virou uma composição de
@@ -260,9 +260,11 @@ SELECT
     r.nome,
     fr.faturamento_total,
     nr.nota_media
-FROM `unipds-503513.entregaja.vw_faturamento_por_restaurante` AS fr
-INNER JOIN `unipds-503513.entregaja.vw_nota_por_restaurante` AS nr USING (restaurante_id)
-INNER JOIN `unipds-503513.entregaja.restaurantes` AS r USING (restaurante_id)
+FROM `unipdsaula-513520.entregaJa.vw_faturamento_por_restaurante` AS fr
+INNER JOIN `unipdsaula-513520.entregaJa.vw_nota_por_restaurante` AS nr
+    USING (restaurante_id) -- equivalente a ON fr.restaurante_id = nr.restaurante_id
+INNER JOIN `unipdsaula-513520.entregaJa.restaurantes` AS r 
+    USING (restaurante_id) -- equivalente a ON fr.restaurante_id = r.restaurante_id
 WHERE fr.faturamento_total > 10000
     AND nr.nota_media < 4
 ;
