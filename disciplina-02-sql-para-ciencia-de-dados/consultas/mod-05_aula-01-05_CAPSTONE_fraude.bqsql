@@ -1,0 +1,443 @@
+-- %%
+--------------------------------------------------------------------------------------
+-- Projeto SQL — Case de Fraude
+-- Da base bruta à tabela de modelagem
+--------------------------------------------------------------------------------------
+-- Público: curso de SQL para cientistas de dados.
+-- Domínio: detecção de fraude em transações.
+-- Entregas: (1) reconstruir em SQL a tabela final de modelagem;
+--           (2) analisar o dataset com SQL.
+
+--------------------------------------------------------------------------------------
+-- Visão geral
+--------------------------------------------------------------------------------------
+-- Você recebeu 6 tabelas cruas (arquivos CSV) e este documento. O projeto tem duas partes:
+--
+-- Parte 1 — Montar a tabela de modelagem. Juntar as tabelas certas em uma única tabela
+-- no grão de transação, pronta para treinar um modelo de detecção de fraude. Existe um
+-- alvo exato a ser atingido.
+--
+-- Parte 2 — Analisar o dataset. A partir dessa tabela, responder a uma demanda de negócio
+-- usando SQL.
+--
+-- Assume-se que as 6 tabelas já foram carregadas no banco com os mesmos nomes dos arquivos:
+-- transacoes, scores_comportamentais, scores_financeiros, scores_modelo, dim_paises,
+-- dim_categorias.
+
+-- %%
+--===================================================================================
+-- Parte 1 — Montar a tabela de modelagem
+--===================================================================================
+-- Contexto
+-- Você é a pessoa cientista de dados do time de risco. Vão treinar um modelo para prever
+-- fraude, mas os dados de cada transação estão espalhados em várias tabelas: os dados da
+-- compra em uma, e três blocos de scores (comportamentais, financeiros e do modelo) em
+-- outras. Além disso, há duas tabelas de apoio (dimensões) de país e categoria.
+--
+-- Sua tarefa é entregar uma única tabela no grão de transação, com as features e o rótulo,
+-- pronta para modelagem.
+
+--------------------------------------------------------------------------------------
+-- As tabelas que você recebeu
+--------------------------------------------------------------------------------------
+-- Tabela                    | Grão                 | Colunas
+-- --------------------------|----------------------|---------------------------------------------------------------
+-- transacoes                | 1 linha / transação  | id_transacao, data_compra, valor_compra, pais, produto,
+--                           |                      | categoria_produto, entrega_doc_1, entrega_doc_2, entrega_doc_3,
+--                           |                      | canal_venda, is_teste, versao_api
+-- scores_comportamentais    | 1 linha / transação  | id_transacao, score_1, score_2, score_4, score_5, score_7,
+--                           |                      | dt_calculo_score, versao_modelo_comportamental
+-- scores_financeiros        | 1 linha / transação  | id_transacao, score_3, score_6, score_9, score_10,
+--                           |                      | moeda_calculo, recalculado
+-- scores_modelo             | 1 linha / transação  | id_transacao, score_8, score_fraude_modelo, fraude,
+--                           |                      | experimento, threshold_decisao
+-- dim_paises                | 1 linha / país       | sigla_pais, nome_pais, regiao, moeda_local, locale, ativo
+-- dim_categorias            | 1 linha / categoria  | id_categoria, departamento, nivel_risco_categoria,
+--                           |                      | requer_doc_adicional, ativo
+--
+-- Os score_1 … score_10 são features anonimizadas (comum em fraude — não sabemos o
+-- significado exato de cada uma, e tudo bem). A chave que liga as tabelas de transação é
+-- id_transacao.
+
+--------------------------------------------------------------------------------------
+-- O alvo: a tabela abt_fraude
+--------------------------------------------------------------------------------------
+-- Sua tabela final deve ter exatamente estas 20 colunas, nesta ordem:
+-- score_1, score_2, score_3, score_4, score_5, score_6, pais, score_7,
+-- produto, categoria_produto, score_8, score_9, score_10,
+-- entrega_doc_1, entrega_doc_2, entrega_doc_3, data_compra, valor_compra,
+-- score_fraude_modelo, fraude
+--
+-- Grão: 1 linha por transação.
+-- Rótulo (alvo do modelo): fraude (0/1).
+-- Critério de aceite: a tabela deve ter exatamente 150.000 linhas e as 20 colunas acima.
+
+--------------------------------------------------------------------------------------
+-- O que você precisa descobrir sozinho
+--------------------------------------------------------------------------------------
+-- 1. Quais tabelas entram. Nem todas as 6 vão para a tabela final. Olhe a lista de
+--    colunas-alvo e descubra de onde vem cada uma. Dica: duas tabelas não contribuem com
+--    nenhuma coluna do alvo — o papel delas é a Parte 2.
+-- 2. Como juntar. Qual chave liga as tabelas de transação? Que tipo de JOIN faz sentido
+--    aqui, sabendo que todas estão no mesmo grão?
+-- 3. Por que 150.000 e não 150.200. Se você juntar tudo direto, vai chegar a 150.200
+--    linhas — 200 a mais que o alvo. Investigue essa diferença: nem toda transação da base
+--    bruta deve ir para um dataset de treino. Encontre o critério e aplique como filtro.
+-- 4. A ordem e a seleção das colunas. O alvo tem uma ordem específica e deixa colunas de
+--    fora (metadados como versão da API, moeda de cálculo, experimento etc.). Isso
+--    significa que SELECT * não resolve — você precisa listar as colunas explicitamente.
+
+--------------------------------------------------------------------------------------
+-- Nota de modelagem (por que fazemos assim)
+--------------------------------------------------------------------------------------
+-- A tabela existe para suportar um modelo supervisionado: cada linha é um exemplo, as
+-- colunas score_* e os atributos da compra são as features, e fraude é o alvo.
+--
+-- score_fraude_modelo é o score de um modelo já existente. Guarde-o como referência /
+-- baseline — num projeto real você discutiria se ele pode virar feature (risco de
+-- vazamento se foi treinado no mesmo rótulo). Aqui ele fica na tabela conforme o alvo.
+--
+-- Fraude é classe rara (~5% das linhas). Lembre-se disso ao avaliar qualquer modelo:
+-- acurácia sozinha engana.
+
+-- persistindo a tabela final de modelagem
+CREATE OR REPLACE TABLE `unipdsaula-513520.capstoneDeFraude.abt_fraude` AS(
+    SELECT
+        t.entrega_doc_1, t.entrega_doc_2, t.entrega_doc_3, t.data_compra, t.valor_compra, t.pais, t.produto, t.categoria_produto,
+        sm.score_8, sm.score_fraude_modelo, sm.fraude, sc.score_1,
+        sc.score_2, sc.score_4, sc.score_5, sc.score_7,
+        sf.score_3, sf.score_6, sf.score_9, sf.score_10
+    FROM `unipdsaula-513520.capstoneDeFraude.transacoes` t
+        INNER JOIN `unipdsaula-513520.capstoneDeFraude.scores_comportamentais` sc
+            USING(id_transacao) -- ON t.id_transacao = sc.id_transacao
+        INNER JOIN `unipdsaula-513520.capstoneDeFraude.scores_financeiros` sf
+            USING(id_transacao) -- ON t.id_transacao = sf.id_transacao
+        INNER JOIN `unipdsaula-513520.capstoneDeFraude.scores_modelo` sm
+            USING(id_transacao) -- ON t.id_transacao = sm.id_transacao
+    WHERE t.is_teste = 0 -- impede o vazamento de registro de smoke test para o dataset
+    )
+;
+
+--------------------------------------------------------------------------------------
+-- Entregável da Parte 1
+--------------------------------------------------------------------------------------
+-- Um script 01_abt.sql que cria abt_fraude de forma reprodutível.
+-- Uma query de verificação provando o aceite:
+SELECT COUNT(*) AS linhas
+FROM `unipdsaula-513520.capstoneDeFraude.abt_fraude`
+; -- deve retornar 150000
+
+-- %%
+--====================================================================================
+-- Parte 2 — Análise de fraude
+--====================================================================================
+-- Contexto
+-- Você acabou de montar a abt_fraude. Agora a liderança de risco chega com um pedido
+-- aberto: eles precisam decidir onde investir no próximo trimestre — apertar regras,
+-- treinar um novo modelo, colocar revisão manual em algum segmento? — e querem que você
+-- diga onde está o problema.
+--
+-- Sua missão
+-- Explore a abt_fraude (use dim_paises e dim_categorias para dar nome e contexto aos
+-- segmentos) e entregue uma leitura do problema de fraude, terminando com uma
+-- recomendação: onde o time deveria focar, e por quê.
+--
+-- Você tem liberdade de método. Um bom caminho costuma passar por quatro perguntas que
+-- você mesmo se faz:
+-- 1. Qual o tamanho do problema? Quão comum é a fraude e quanto dinheiro está exposto?
+-- 2. Onde ela se concentra? Em que segmentos o risco é maior? País, categoria, faixa de
+--    valor, canal — você decide o que vale investigar e o que é ruído.
+-- 3. O que já existe funciona? O score_fraude_modelo realmente separa fraude de não-
+--    fraude? Dá para confiar nele do jeito que está?
+-- 4. E daí? Dado o que você achou, qual é a recomendação de maior impacto?
+
+--------------------------------------------------------------------------------------
+-- Como um analista sênior atacaria isto (dicas, não regras)
+--------------------------------------------------------------------------------------
+-- Fraude é rara (~5%). Contagem absoluta engana — na maioria das perguntas você vai
+-- querer a taxa de fraude, não o volume bruto.
+--
+-- Ao rankear segmentos, desconfie de grupos minúsculos: um país com 12 transações e 1
+-- fraude "lidera" qualquer ranking sem significar nada. Estabeleça um piso de volume antes
+-- de comparar.
+--
+-- "O modelo funciona?" não se responde com uma métrica só. Um jeito honesto é fatiar a
+-- população em faixas por score e checar se a taxa de fraude cresce de forma consistente
+-- conforme o score sobe — se não cresce, o score não está ordenando risco.
+--
+-- Todo número que você reportar deveria caber numa frase de negócio. Se não consegue
+-- explicar por que aquele número importa, provavelmente ele não importa.
+
+--------------------------------------------------------------------------------------
+-- Entregável da Parte 2
+--------------------------------------------------------------------------------------
+-- 02_analises.sql — as queries que sustentam a sua leitura (comentadas).
+-- No README, 3 a 5 bullets de conclusão: os sinais de fraude mais fortes que você
+-- encontrou e a sua recomendação final.
+--
+-- Trate como um memo curto para a liderança de risco — não como um dump de queries. O que
+-- diferencia um bom entregável não é a quantidade de análises, e sim a clareza da história:
+-- problema → onde está → o que fazer.
+
+--------------------------------------------------------------------------------------
+-- Nice to Have (Recomendados)
+--------------------------------------------------------------------------------------
+-- Embora não tenham sido solicitados, vale reforçar: análises que traduzem perguntas de
+-- negócio em queries ganham muito quando são comunicadas bem. Um relatório de
+-- recomendações — acompanhado de uma apresentação (PowerPoint) com os insights mais
+-- relevantes — mostra não só domínio técnico, mas também a capacidade de transformar dados
+-- em decisão, que é o que se espera de um profissional sênior.
+
+/* ---------------------------------------------------------------------
+  2.1. PANORAMA: tamanho do problema
+       antes de recortar por segmento, precisamos da linha de base:
+       quao grande e o problema, em numero e em dinheiro?
+  ---------------------------------------------------------------------- */
+SELECT
+    COUNT(*) AS ttl_transacoes, -- quantidade de transações na base
+    SUM(fraude) AS ttl_fraudes, -- quantidade de fraudes na base
+    ROUND((AVG(fraude) * 100), 2) AS tx_media_fraude_pct, -- taxa de fraude em %
+    ROUND(SUM(CASE WHEN fraude = 1 THEN valor_compra ELSE 0 END), 2) AS valor_exposto_fraude, -- valor total exposto a fraude
+    ROUND(AVG(CASE WHEN fraude = 1 THEN valor_compra END), 2) AS ticket_medio_fraude, -- ticket médio das transações fraudulentas
+    ROUND(AVG(valor_compra), 2) AS ticket_medio_geral -- ticket médio geral
+FROM `unipdsaula-513520.capstoneDeFraude.abt_fraude`
+;
+            /* -----------------------------------------------------
+               INSIGHT:
+               - 5% obtido e a regua que embasara a estrategia de risco,
+                 sera o benchmark a ser comparado com os segmentos de risco
+                 testados no capstone.
+               - ticket_medio_fraude = 72.9$; ticket_medio_geral = 43.5$;
+                 uma possivel indicacao de que as fraudes ocorrem nas 
+                 transacoes de maior valor quando comparado a media geral.
+                 (obs: analisar com parcimonia, pois, nao houve tratamento
+                 de outliers, e a media pode ser distorcida por valores
+                 muito altos, que nao sao representativos do comportamento
+                 geral da populacao).
+               ----------------------------------------------------- */ 
+
+/* ---------------------------------------------------------------------
+   2.2. FRAUDE POR PAÍS (com dimensão + piso por volume de transações)
+        primeiro recorte natural: o risco é o mesmo em todos os países?
+        ou há algum país que se destaca?
+        o HAVING descarta praças pequenas demais para uma taxa confiável.
+   --------------------------------------------------------------------- */
+SELECT
+    p.nome_pais,
+    p.regiao,
+    COUNT(*) AS ttl_transacoes,
+    ROUND((AVG(fraude) * 100), 2) AS tx_media_fraude_pct,
+FROM `unipdsaula-513520.capstoneDeFraude.abt_fraude` f
+    INNER JOIN `unipdsaula-513520.capstoneDeFraude.dim_paises` p
+        ON f.pais = p.sigla_pais
+GROUP BY p.nome_pais, p.regiao
+HAVING COUNT(*) >= 1000 -- linha de corte para um volume mínimo de 1000 transações
+order BY tx_media_fraude_pct DESC
+;
+            /* -----------------------------------------------------
+               INSIGHT:
+               taxa_fraude_pct / Brasil = 5.25%;
+               ja esta acima da taxa media geral de 5% obtida no panorama,
+               alem de ter um volume de transacoes de 111628 (muito maior
+               se comparado ao segundo pais - Argentina = 31964).
+               O Brasil domina a taxa geral por volume de transacoes e 
+               fraudes, faz sentido, portanto, calibrar as acoes para 
+               focar no Brasil, ao inves de tratar todos os paises com
+               o mesmo peso.
+               ----------------------------------------------------- */ 
+
+/* ---------------------------------------------------------------------
+   2.3. RISCO CADASTRADO vs REALIDADE (JOIN com dim_categorias)
+        A empresa classificou as categorias de risco como baixo/medio/alto.
+        Antes de confiar nessa etiqueta para tomar decisao, e preciso testar
+        se ela bate com as FRAUDES OBSERVADAS (reais).
+   --------------------------------------------------------------------- */
+SELECT
+    c.nivel_risco_categoria,
+    COUNT(*) AS ttl_transacoes,
+    ROUND((AVG(f.fraude) * 100), 2) AS tx_fraude_pct
+FROM `unipdsaula-513520.capstoneDeFraude.abt_fraude` f
+    INNER JOIN `unipdsaula-513520.capstoneDeFraude.dim_categorias` c
+        ON f.categoria_produto = c.id_categoria
+GROUP BY c.nivel_risco_categoria
+ORDER BY tx_fraude_pct DESC
+;
+            /* -----------------------------------------------------
+               INSIGHT:
+               medio = 5.21%; alto = 5.06%; baixo = 4,74%
+               não é recomendável utilizar essa etiqueta como variavel
+               para calibracao ou composicao de features de um modelo
+               de ML, pois não separa bem o risco real de fraude, as
+               taxas circulam todas em torno da media, e a classificacao
+               "medio" tem a maior taxa de fraude, contrariando a 
+               expectativa, em que "alto" deveria agrupar o maior numero
+               de transacoes fraudulentas.
+               ----------------------------------------------------- */ 
+
+/* ---------------------------------------------------------------------
+   2.4. FRAUDE POR FAIXA DE VALOR (CASE WHEN)
+        Transformar o valor continuo em faixas comparaveis.
+   --------------------------------------------------------------------- */
+SELECT
+    CASE
+        WHEN valor_compra < 100 THEN '1) ate 100'
+        WHEN valor_compra < 500 THEN '2) 100-500'
+        ELSE '3) 500+'
+    END AS faixa_valor,
+    COUNT(*) AS ttl_transacoes,
+    ROUND((AVG(f.fraude) * 100), 2) AS tx_fraude_pct
+FROM `unipdsaula-513520.capstoneDeFraude.abt_fraude` f
+GROUP BY faixa_valor
+ORDER BY faixa_valor ASC
+;
+            /* -----------------------------------------------------
+               INSIGHT:
+               Ha uma discrepancia grande entre os volumes de 
+               trançaões das as faixas de valor,
+               o que sugere a necessidade de identificar em que
+               faixas realmente se concentra o volume financeiro.
+               ----------------------------------------------------- */ 
+
+-- comparando taxa de fraude e identiicando onde esta o dinheiro por faixa
+WITH base AS (
+    SELECT
+        CASE
+            WHEN valor_compra < 100 THEN '1) ate 100'
+            WHEN valor_compra < 500 THEN '2) 100-500'
+            WHEN valor_compra >= 500 THEN '3) 500+'
+            ELSE '4) NULL'
+        END AS faixa_valor,
+    fraude,
+    valor_compra
+    FROM `unipdsaula-513520.capstoneDeFraude.abt_fraude`
+)
+SELECT
+    faixa_valor,
+    COUNT(*) AS ttl_transacoes,
+    SUM(fraude) AS fraudes,
+    ROUND(((SUM(fraude)/COUNT(*)) * 100), 2) AS tx_media_fraude_pct, -- ou ROUND((AVG(fraude) * 100), 2) AS taxa_fraude_pct
+    ROUND(((SUM(fraude)/(SUM(SUM(fraude)) OVER())) * 100), 2) AS pct_dos_casos, -- percentual das fraudes totais nesta faixa (valor da faixa, em relação ao total da tabela)
+    ROUND(SUM(CASE WHEN fraude = 1 THEN valor_compra ELSE 0 END), 2) AS valor_exposto, -- caso o registro seja fraude, então somará o valor da compra
+    ROUND((SUM(CASE WHEN fraude = 1 THEN valor_compra ELSE 0 END)
+        / SUM(SUM(CASE WHEN fraude = 1 THEN valor_compra ELSE 0 END)) OVER()) * 100, 2) AS pct_do_valor_exposto, -- percentual do valor exposto a fraude do grupo especifico em relacao a base toda
+    ROUND(SAFE_DIVIDE(
+        SUM(CASE WHEN fraude = 1 THEN valor_compra ELSE 0 END),
+        SUM(fraude)
+        ), 2) AS tx_perda_media_por_fraude
+FROM base
+GROUP BY faixa_valor 
+ORDER BY faixa_valor ASC
+;
+            /* -----------------------------------------------------
+               INSIGHT:
+               - taxa_fraude_pct: responde qual e a faixa que apresenta
+                 o maior risco de fraude (a probabilidade na faixa 3 eCe 
+                 3 vezes maior do que na faixa 1);
+               - fraudes e pct_dos_casos: apontam para a faixa que possui
+                 a maior quantidade de fraudes (faixa 1 = 6313 = 84,17%);
+               - valor_exposto e pct_do_valor_exposto: respondem em que
+                 faixa está concentra a perda financeira mais significante,
+                 a faixa 2 concentra 42,6% das perdas;.
+               - tx_perda_media_por_fraude: indica qual é a faixa que tem
+                 o maior impacto individual por fraude;
+
+               RESUMO:
+               - fraudes frequentes de baixo impacto na faixa 1;
+               - fraudes raras de altissimo impacto financeiro na faixa 3;
+               - fraudes frequentes e de grande volume de perda financeira
+                 total na faixa 2;
+
+               RECOMENDACOES:
+               - priorizar a faixa 2 para prevencao a perdas financeiras;
+               - aplicar regras mais rigidas para bloqueios na faixa 3,
+                 a faixa 3 e estrategica, pois dada a quantidade de
+                 operacoes, a friccao nao causaria grande taxa de
+                 insatisfacao.
+               ----------------------------------------------------- */
+
+/* ---------------------------------------------------------------------
+   2.5. O SCORE DO MODELO SEPARA FRAUDE? (NTILE - funcao de janela)
+        Dividir as bases em 10 faixas iguais por score e medir a taxa
+        de cada uma. Espera-se que a taxa cresça de forma consistente
+        com o decil de 1 a 10.
+   --------------------------------------------------------------------- */
+
+-- 1o passo da CTE, agrupar fraudes por decil
+WITH faixas as (
+    SELECT
+        fraude,
+        NTILE(10) OVER(ORDER BY score_fraude_modelo) AS decil
+    FROM `unipdsaula-513520.capstoneDeFraude.abt_fraude`
+)
+SELECT
+    decil,
+    COUNT(*) AS ttl_transacoes,
+    SUM(fraude) AS fraudes,
+    ROUND((AVG(fraude) * 100), 2) AS tx_media_fraude_pct
+FROM faixas
+GROUP BY decil
+ORDER BY decil ASC
+;
+            /* -----------------------------------------------------
+               INSIGHT:
+               Os scores são originalmente progressivos, entao deveriam
+               apresentar uma taxa de fraude crescente do decil 1 ao 10,
+               o que vemos sao discrepancias com decis baixos apresentando
+               taxas mais altas que decis altos.
+               
+               RECOMENDACOES:
+               Recalibrar o modelo, pois, nao esta apontando bem o
+               risco de fraude.
+               ----------------------------------------------------- */ 
+
+-- %%
+--===================================================================================
+-- Parte 3 — Publicar no GitHub
+--===================================================================================
+-- Estrutura sugerida do repositório:
+-- projeto-sql-fraude/
+-- ├── README.md                   <- resumo do projeto, decisões e principais achados
+-- ├── sql/
+-- │   ├── 01_abt.sql              <- construção da tabela de modelagem (abt_fraude)
+-- │   └── 02_analises.sql         <- queries da análise de fraude (Parte 2)
+-- ├── relatorio/
+-- │   ├── recomendacoes.md        <- relatório de recomendações (o "memo" para a liderança)
+-- │   └── recomendacoes.pdf       <- (opcional) mesma coisa exportada para leitura
+-- ├── apresentacao/
+-- │   └── insights_fraude.pptx    <- deck com os principais insights
+-- ├── dados/
+-- │   ├── README.md               <- origem e dicionário das tabelas
+-- │   └── .gitkeep                <- dados não versionados; ver nota
+-- ├── assets/
+-- │   └── img/                    <- gráficos usados no relatório e no deck
+-- └── .gitignore                  <- ignora dados brutos, credenciais, temporários
+
+--------------------------------------------------------------------------------------
+-- O que incluir no README.md principal
+--------------------------------------------------------------------------------------
+-- Pense nele como a página que decide se alguém vai continuar lendo. Ordem sugerida de
+-- seções:
+-- 1. Título e resumo — uma linha dizendo o que o projeto faz ("Reconstrução de uma tabela
+--    de modelagem de fraude em SQL e análise dos principais fatores de risco").
+-- 2. Contexto do problema — 2-3 frases: fraude é rara (~5%), o objetivo é montar a base
+--    de treino e entender onde o risco se concentra.
+-- 3. Dados — quais tabelas existem, o grão de cada uma e a chave (id_transacao); link
+--    para dados/README.md com o detalhe.
+-- 4. Construção da abt_fraude — quais tabelas entraram e por quê, o tipo de JOIN, e
+--    principalmente o filtro is_teste = 0 (150.200 → 150.000) com a justificativa; link
+--    para sql/01_abt.sql.
+-- 5. Análises realizadas — lista curta das perguntas respondidas; link para
+--    sql/02_analises.sql.
+-- 6. Principais achados — 3 a 5 bullets, cada um com número + implicação (ex.: "risco
+--    ~3× maior acima de R$ 500 → priorizar tickets altos"; "score atual só é confiável no
+--    decil mais alto").
+-- 7. Recomendações e materiais — 2-3 frases com a recomendação central e links para
+--    relatorio/recomendacoes.md e apresentacao/insights_fraude.pptx.
+-- 8. Como reproduzir — pré-requisitos (SGBD), ordem de execução dos scripts e nota de
+--    dialeto (Postgres/MySQL/SQLite).
+-- 9. Estrutura do repositório — a árvore acima, para quem quiser navegar.
+-- 10. Autor / contato — nome, LinkedIn, data.
+--
+-- Dica de coerência: os achados do item 6 do README, os bullets de conclusão do relatorio/
+-- e os slides de insight do .pptx devem contar a mesma história com os mesmos números —
+-- só mudando a profundidade. README resume, relatório aprofunda, deck destaca.
